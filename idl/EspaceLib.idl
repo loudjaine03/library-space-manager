@@ -1,0 +1,173 @@
+/*
+ * EspaceLib - CORBA interface of the space booking system of a mediatheque.
+ *
+ * Architecture: client-server.
+ *   - The SERVER exports BookingService (for the clients) and SensorService
+ *     (for the people-counting sensors of the free-access spaces).
+ *   - Each CLIENT exports a BookingListener so the server can push live
+ *     updates back (CORBA callback).
+ *
+ * Three kinds of spaces (bookingMode):
+ *   WHOLE : the whole room is booked (conference, multimedia, computer labs, meeting rooms)
+ *   SEAT  : one workstation ("poste") is booked (open-access computer room)
+ *   FREE  : no booking, free access; live occupancy measured by sensors
+ *           (reading room, library)
+ *
+ * Object references travel as IOR strings. CORBA strings cannot be null:
+ * empty values are sent as "".
+ */
+module EspaceIDL {
+
+    typedef sequence<string> StringList;
+
+    struct Room {
+        string     roomId;
+        string     name;
+        string     type;           // CONFERENCE, MULTIMEDIA, COMPUTER_LAB, COMPUTER_OPEN, MEETING, READING, LIBRARY
+        string     bookingMode;    // WHOLE, SEAT, FREE
+        long       capacity;       // people (WHOLE, FREE) or workstations (SEAT)
+        string     equipment;
+        string     description;
+        StringList allowedCategories; // privileges: who may book (STUDENT, TEACHER, STAFF)
+        boolean    open;
+    };
+    typedef sequence<Room> RoomList;
+
+    struct Slot {
+        long    slot;              // 0 = 08:00-09:00 ...
+        string  label;
+        boolean free;              // WHOLE: room free; SEAT: at least one workstation free
+        boolean mine;
+        boolean past;
+        long    freeSeats;         // SEAT rooms only (0 otherwise)
+        long    totalSeats;
+    };
+    typedef sequence<Slot> SlotList;
+
+    struct Seat {
+        long    seat;              // workstation number, 1..N
+        boolean free;
+        boolean mine;
+    };
+    typedef sequence<Seat> SeatList;
+
+    struct Booking {
+        string    bookingId;
+        string    roomId;
+        string    roomName;
+        string    date;            // YYYY-MM-DD
+        long      slot;
+        string    slotLabel;
+        long      seat;            // 0 = whole room, otherwise workstation number
+        string    username;
+        string    fullName;
+        long      participants;
+        string    purpose;         // stored encrypted on the server
+        string    status;          // CONFIRMED, CANCELLED, COMPLETED
+        long long createdAt;
+    };
+    typedef sequence<Booking> BookingList;
+
+    struct UserInfo {
+        string username;
+        string fullName;
+        string email;              // stored encrypted on the server
+        string phone;              // stored encrypted on the server
+        string category;           // STUDENT, TEACHER, STAFF
+        string role;               // MEMBER or ADMIN
+    };
+
+    struct Session {
+        string    token;
+        UserInfo  user;
+        long long expiresAt;
+    };
+
+    struct Zone {                  // a free-access space and its live occupancy
+        string    zoneId;
+        string    name;
+        long      capacity;
+        long      count;           // people currently inside (sensors)
+        long long updatedAt;
+        string    sensorId;
+    };
+    typedef sequence<Zone> ZoneList;
+
+    struct RoomStat {
+        string roomId;
+        string roomName;
+        long   confirmed;
+        long   cancelled;
+    };
+    typedef sequence<RoomStat> StatList;
+
+    struct AuditEntry {
+        long long time;
+        string    username;
+        string    action;
+        string    details;
+    };
+    typedef sequence<AuditEntry> AuditList;
+
+    struct ServerInfo {
+        string name;
+        string publicKey;          // X25519 key used to encrypt passwords sent by clients
+        long   openingHour;
+        long   slotCount;
+        long   maxDaysAhead;
+    };
+
+    exception SlotTaken      { string reason; };
+    exception NotAuthorized  { string reason; };
+    exception InvalidRequest { string reason; };
+    exception AuthFailed     { string reason; };
+
+    /* Implemented by each CLIENT: called by the server when something changes. */
+    interface BookingListener {
+        oneway void onBookingChanged(in string roomId, in string date, in long slot, in string status);
+        oneway void onOccupancyChanged(in string zoneId, in long count, in long capacity);
+        boolean ping();
+    };
+
+    /* Implemented by the SERVER, used by the clients. */
+    interface BookingService {
+        ServerInfo getServerInfo();
+
+        void registerMember(in string username, in string fullName, in string email,
+                            in string phone, in string category, in string sealedPassword)
+             raises (InvalidRequest);
+        Session login(in string username, in string sealedPassword) raises (AuthFailed);
+        void logout(in string token);
+
+        RoomList listRooms(in string token) raises (NotAuthorized);
+        SlotList getAvailability(in string token, in string roomId, in string date)
+             raises (NotAuthorized, InvalidRequest);
+        SeatList getSeats(in string token, in string roomId, in string date, in long slot)
+             raises (NotAuthorized, InvalidRequest);
+        /* seat = 0 for a whole room; for a SEAT room: 1..N, or 0 = first free workstation */
+        Booking bookRoom(in string token, in string roomId, in string date, in long slot,
+                         in long seat, in long participants, in string purpose)
+             raises (SlotTaken, NotAuthorized, InvalidRequest);
+        void cancelBooking(in string token, in string bookingId)
+             raises (NotAuthorized, InvalidRequest);
+        BookingList myBookings(in string token) raises (NotAuthorized);
+
+        ZoneList getOccupancy(in string token) raises (NotAuthorized);
+
+        /* administrator only */
+        BookingList allBookings(in string token, in string date) raises (NotAuthorized, InvalidRequest);
+        void saveRoom(in string token, in Room room) raises (NotAuthorized, InvalidRequest);
+        StatList statistics(in string token) raises (NotAuthorized);
+        AuditList auditLog(in string token, in long limit) raises (NotAuthorized);
+
+        void subscribe(in string token, in string listenerIor) raises (NotAuthorized, InvalidRequest);
+    };
+
+    /* Implemented by the SERVER, used by the people-counting sensors.
+       Every report is signed with HMAC-SHA256 using the sensors' secret key. */
+    interface SensorService {
+        long reportOccupancy(in string sensorId, in string zoneId, in long entries, in long exits,
+                             in long long timestamp, in string signature)
+             raises (NotAuthorized, InvalidRequest);
+    };
+};
